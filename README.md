@@ -52,10 +52,10 @@ The frontend will be available at `http://localhost:5173`.
 7. Set any required environment variables (e.g., `PORT`).
 8. Click **Create Web Service**.
 
-**Important:** After deploying the backend, update the API endpoint URL in `frontend/src/pages/Home.jsx` from `http://localhost:5000/api/analyze` to your newly deployed Render URL.
+**Important:** In local development, the Vite dev server automatically proxies `/api` requests to `http://localhost:5000`. After deploying the backend, set the `VITE_API_URL` environment variable in Vercel (for example, `https://your-backend.onrender.com`) so the frontend connects to your deployed API.
 
 ## Features
-- **Real-time URL Analysis**: Detects malformed URLs, IP domains, excessive subdomains, and keywords.
-- **Risk Score Meter**: Visual indicator of the danger level of a URL.
-- **Scan History**: Local storage based history of previously scanned URLs.
-- **Cybersecurity Aesthetic**: Neon glow effects, dark mode, and sleek animations.
+- **Real-time URL Analysis**: Detects malformed URLs, dangerous URI schemes, IP domains, punycode homographs, brand impersonation, URL shorteners, excessive subdomains, open-redirect parameters, and urgency keywords.
+- **Risk Score Meter**: Visual indicator of the danger level and heuristic confidence score of a URL.
+- **Scan History**: Local storage based history of previously scanned URLs with status indicators.
+- **Minimal SaaS Interface**: Clean responsive design with interactive particle background, mobile-safe modals, and smooth Framer Motion animations.

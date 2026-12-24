@@ -1,48 +1,79 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Search, Loader2, Link2, Shield, Globe, Cpu, AlertCircle, Activity, Target } from 'lucide-react';
+import { Search, Loader2, Link2, AlertCircle, X } from 'lucide-react';
 import axios from 'axios';
 import RiskMeter from '../components/RiskMeter';
 import ThreatDetails from '../components/ThreatDetails';
+import useIsMobile from '../utils/useIsMobile';
+import { getAnalyzeEndpoint, isValidScanUrl } from '../utils/url';
+import { saveScanEntry } from '../utils/storage';
 
-const Home = () => {
+const SCAN_STEPS = [
+  'Checking URL structure...',
+  'Inspecting domain and TLD...',
+  'Checking for spoofing patterns...',
+  'Calculating risk score...',
+];
+
+const MIN_SCAN_DURATION_MS = 900;
+const SLOW_LOADING_MS = 8000;
+const REQUEST_TIMEOUT_MS = 25000;
+
+const Home = ({ isModalOpen }) => {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [url, setUrl] = useState('');
   const [loading, setLoading] = useState(false);
+  const [isSlowLoading, setIsSlowLoading] = useState(false);
   const [scanStep, setScanStep] = useState(0);
   const [scanProgress, setScanProgress] = useState(0);
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
   const [validationError, setValidationError] = useState('');
 
-  const scanSteps = [
-    { icon: <Globe size={18} />, label: 'Inspecting domain architecture...' },
-    { icon: <Shield size={18} />, label: 'Verifying SSL/TLS certificates...' },
-    { icon: <Activity size={18} />, label: 'Consulting threat intelligence...' },
-    { icon: <Cpu size={18} />, label: 'Analyzing heuristic patterns...' },
-    { icon: <Target size={18} />, label: 'Calculating risk probability...' }
-  ];
+  const isMobile = useIsMobile();
+  const activeRequestRef = useRef({
+    controller: null,
+    slowTimer: null,
+    timeoutTimer: null,
+    timedOut: false,
+    cancelled: false,
+  });
+  const lastAutoScannedRef = useRef('');
+
+  const clearRequestTimers = () => {
+    if (activeRequestRef.current.slowTimer) {
+      clearTimeout(activeRequestRef.current.slowTimer);
+      activeRequestRef.current.slowTimer = null;
+    }
+    if (activeRequestRef.current.timeoutTimer) {
+      clearTimeout(activeRequestRef.current.timeoutTimer);
+      activeRequestRef.current.timeoutTimer = null;
+    }
+  };
 
   useEffect(() => {
-    let stepInterval;
-    let progressInterval;
+    const reqState = activeRequestRef.current;
+    return () => {
+      if (reqState.controller) reqState.controller.abort();
+      if (reqState.slowTimer) clearTimeout(reqState.slowTimer);
+      if (reqState.timeoutTimer) clearTimeout(reqState.timeoutTimer);
+    };
+  }, []);
 
-    if (loading) {
-      // Step cycling
-      stepInterval = setInterval(() => {
-        setScanStep((prev) => (prev < scanSteps.length - 1 ? prev + 1 : prev));
-      }, 600);
+  useEffect(() => {
+    if (!loading) return;
 
-      // Smooth progress bar fill
-      progressInterval = setInterval(() => {
-        setScanProgress((prev) => {
-          if (prev >= 100) return 100;
-          return prev + 1;
-        });
-      }, 30);
-    } else {
-      setScanStep(0);
-      setScanProgress(0);
-    }
+    const stepInterval = setInterval(() => {
+      setScanStep((prev) => (prev < SCAN_STEPS.length - 1 ? prev + 1 : prev));
+    }, 320);
+
+    const progressInterval = setInterval(() => {
+      setScanProgress((prev) => {
+        if (prev >= 92) return 92;
+        return Math.min(92, prev + (prev < 60 ? 5 : 1));
+      });
+    }, 45);
 
     return () => {
       clearInterval(stepInterval);
@@ -50,220 +81,307 @@ const Home = () => {
     };
   }, [loading]);
 
-  const isValidUrl = (string) => {
-    try {
-      if (!string.includes('.') || string.length < 3) return false;
-      const testUrl = string.startsWith('http') ? string : `https://${string}`;
-      new URL(testUrl);
-      return true;
-    } catch (_) {
-      return false;
+  const runAnalysis = useCallback(async (targetUrl) => {
+    if (activeRequestRef.current.controller) return;
+
+    const trimmedUrl = targetUrl.trim();
+    setValidationError('');
+    setError('');
+
+    if (!trimmedUrl) {
+      setValidationError('Enter a URL to check.');
+      return;
     }
-  };
+
+    if (!isValidScanUrl(trimmedUrl)) {
+      setValidationError('Enter a valid URL (for example, https://example.com).');
+      return;
+    }
+
+    setScanStep(0);
+    setScanProgress(0);
+    setIsSlowLoading(false);
+    setResult(null);
+    setLoading(true);
+
+    const controller = new AbortController();
+    activeRequestRef.current.controller = controller;
+    activeRequestRef.current.timedOut = false;
+    activeRequestRef.current.cancelled = false;
+
+    activeRequestRef.current.slowTimer = setTimeout(() => {
+      setIsSlowLoading(true);
+    }, SLOW_LOADING_MS);
+
+    activeRequestRef.current.timeoutTimer = setTimeout(() => {
+      activeRequestRef.current.timedOut = true;
+      controller.abort();
+    }, REQUEST_TIMEOUT_MS);
+
+    const startedAt = Date.now();
+
+    try {
+      const response = await axios.post(
+        getAnalyzeEndpoint(),
+        { url: trimmedUrl },
+        { signal: controller.signal }
+      );
+
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < MIN_SCAN_DURATION_MS) {
+        await new Promise((resolve) => setTimeout(resolve, MIN_SCAN_DURATION_MS - elapsed));
+      }
+
+      if (controller.signal.aborted) return;
+
+      setScanProgress(100);
+      setResult(response.data);
+
+      saveScanEntry({
+        url: response.data.url,
+        score: response.data.riskScore,
+        status: response.data.status,
+        timestamp: response.data.timestamp,
+      });
+    } catch (err) {
+      if (activeRequestRef.current.timedOut) {
+        setError('Request timed out. Please try again.');
+      } else if (activeRequestRef.current.cancelled) {
+        setError('');
+      } else if (axios.isCancel(err) || err?.code === 'ERR_CANCELED') {
+        return;
+      } else if (err?.response?.data?.error) {
+        setError(err.response.data.error);
+      } else {
+        setError('Could not reach the scanner API. Make sure the backend server is running.');
+      }
+      console.error('URL analysis failed:', err);
+    } finally {
+      clearRequestTimers();
+      activeRequestRef.current.controller = null;
+      setLoading(false);
+      setIsSlowLoading(false);
+      setScanStep(0);
+      setScanProgress(0);
+    }
+  }, []);
+
+  useEffect(() => {
+    const queryUrl = searchParams.get('url');
+    if (!queryUrl || lastAutoScannedRef.current === queryUrl) return;
+    lastAutoScannedRef.current = queryUrl;
+    setUrl(queryUrl);
+    setSearchParams({}, { replace: true });
+    runAnalysis(queryUrl);
+  }, [searchParams, setSearchParams, runAnalysis]);
 
   const handlePaste = async () => {
     try {
       const text = await navigator.clipboard.readText();
       if (text) {
-        setUrl(text);
+        setUrl(text.trim());
         if (validationError) setValidationError('');
+        if (error) setError('');
       }
     } catch (err) {
       console.error('Failed to read clipboard:', err);
     }
   };
 
-  const analyzeUrl = async (e) => {
-    if (e) e.preventDefault();
-    if (loading) return; // Prevent double clicks
-
+  const handleClear = () => {
+    setUrl('');
     setValidationError('');
-    if (!url.trim()) return;
-
-    if (!isValidUrl(url)) {
-      setValidationError('Please enter a valid URL');
-      return;
-    }
-
-    setLoading(true);
     setError('');
-    setResult(null);
+  };
 
-    try {
-      const response = await axios.post('https://hexaphish.onrender.com/api/analyze', { url });
-
-      // Total scan time ~3 seconds for "Premium Feel"
-      await new Promise(resolve => setTimeout(resolve, 3200));
-
-      setResult(response.data);
-
-      // Save to local storage
-      const history = JSON.parse(localStorage.getItem('hexaphish_history') || '[]');
-      const newEntry = {
-        url: response.data.url,
-        score: response.data.riskScore,
-        status: response.data.status,
-        timestamp: response.data.timestamp
-      };
-      localStorage.setItem('hexaphish_history', JSON.stringify([newEntry, ...history].slice(0, 50)));
-
-    } catch (err) {
-      setError('Neural engine unavailable. Please check backend connection.');
-      console.error(err);
-    } finally {
-      setLoading(false);
+  const handleCancelScan = () => {
+    if (activeRequestRef.current.controller) {
+      activeRequestRef.current.cancelled = true;
+      activeRequestRef.current.controller.abort();
     }
   };
 
+  const analyzeUrl = (e) => {
+    if (e) e.preventDefault();
+    runAnalysis(url);
+  };
+
   return (
-    <div className="w-full min-h-[calc(100vh-8rem)] flex flex-col items-center justify-center py-10 sm:py-20 px-4 sm:px-6 relative overflow-hidden">
-
-      {/* Background Decorative Elements */}
-      <div className="absolute top-0 left-1/2 -translate-x-1/2 w-full h-full max-w-7xl pointer-events-none z-0">
-        <div className="absolute top-[10%] left-[5%] w-64 h-64 sm:w-96 sm:h-96 bg-primary/5 rounded-full blur-[120px] animate-pulse"></div>
-        <div className="absolute bottom-[20%] right-[5%] w-64 h-64 sm:w-96 sm:h-96 bg-primary/5 rounded-full blur-[120px] animate-pulse" style={{ animationDelay: '1s' }}></div>
-      </div>
-
-      <motion.div
-        animate={{ opacity: loading ? 0.3 : 1, y: loading ? -10 : 0 }}
-        className="text-center mb-10 sm:mb-16 relative z-10 transition-all duration-700"
-      >
-        <motion.div
-          initial={{ scale: 0.8, opacity: 0 }}
-          animate={{ scale: 1, opacity: 1 }}
-          transition={{ duration: 0.5 }}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-surface-900 text-white text-[10px] font-black tracking-[0.3em] mb-6 sm:mb-8 uppercase border border-surface-700 shadow-xl"
-        >
-          <div className="w-1.5 h-1.5 rounded-full bg-primary animate-ping" />
-          Neural Engine V2.0 Active
-        </motion.div>
-        <h1 className="text-5xl sm:text-6xl md:text-8xl font-black mb-6 sm:mb-8 text-text-900 tracking-tighter leading-[0.9]">
+    <div
+      className={`w-full min-h-[calc(100vh-8rem)] flex flex-col items-center justify-center py-12 sm:py-20 px-4 sm:px-6 relative overflow-x-clip transition-all duration-300 ${
+        isModalOpen && isMobile ? 'blur-md brightness-75 scale-[0.98]' : ''
+      }`}
+    >
+      <div className="text-center mb-8 sm:mb-12 relative z-10">
+        <p className="text-xs font-semibold uppercase tracking-[0.16em] text-primary mb-3">
+          URL Security Scanner
+        </p>
+        <h1 className="text-4xl sm:text-6xl md:text-7xl font-extrabold mb-4 text-text-900 tracking-tight leading-none">
           HEXA<span className="text-primary">PHISH</span>
         </h1>
-        <p className="text-text-500 max-w-2xl mx-auto text-base sm:text-lg md:text-xl font-medium leading-relaxed px-4">
-          Advanced threat intelligence for modern security. <br className="hidden md:block" /> Detect malicious patterns with precision.
+        <p className="text-text-600 max-w-xl mx-auto text-sm sm:text-base md:text-lg leading-relaxed px-2">
+          Paste a link to check for spoofing, obfuscation, and phishing signals.
         </p>
-      </motion.div>
+      </div>
 
-      <motion.form
+      <form
         onSubmit={analyzeUrl}
-        initial={{ opacity: 0, y: 20 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ delay: 0.2 }}
-        className="w-full max-w-3xl relative group mb-16 sm:mb-20 z-10"
+        className="w-full max-w-2xl relative mb-10 sm:mb-14 z-10"
       >
-        <div className={`relative flex items-center bg-white rounded-[2rem] sm:rounded-[2.5rem] border-2 ${loading ? 'border-primary' : validationError ? 'border-danger' : 'border-surface-200'} p-2 sm:p-3 shadow-2xl transition-all duration-500`}>
-          <motion.button
-            type="button"
-            onClick={handlePaste}
-            disabled={loading}
-            whileHover={{ scale: 1.1 }}
-            whileTap={{ scale: 0.9 }}
-            title="Paste from clipboard"
-            className={`pl-4 sm:pl-6 pr-2 sm:pr-3 flex items-center justify-center transition-colors outline-none ${validationError ? 'text-danger' : 'text-text-400 hover:text-primary'}`}
-          >
-            <Link2 size={24} className={loading ? 'text-primary' : ''} />
-          </motion.button>
-          <input
-            type="text"
-            value={url}
-            onChange={(e) => {
-              setUrl(e.target.value);
-              if (validationError) setValidationError('');
-            }}
-            disabled={loading}
-            placeholder="Suspicious URL..."
-            className="flex-1 bg-transparent border-none outline-none text-text-900 px-2 sm:px-3 py-4 sm:py-6 font-mono text-base sm:text-xl placeholder:text-text-300 focus:ring-0"
-          />
+        <div
+          className={`flex flex-col sm:flex-row items-stretch sm:items-center bg-white rounded-2xl border ${
+            loading
+              ? 'border-primary ring-2 ring-primary/15'
+              : validationError
+                ? 'border-danger ring-2 ring-danger/10'
+                : 'border-surface-200 focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-primary/10'
+          } p-1.5 shadow-soft-lg transition-all duration-200`}
+        >
+          <div className="flex items-center flex-1 min-w-0">
+            <button
+              type="button"
+              onClick={handlePaste}
+              disabled={loading}
+              title="Paste from clipboard"
+              aria-label="Paste URL from clipboard"
+              className={`pl-3.5 pr-2 py-2.5 flex items-center justify-center transition-colors outline-none cursor-pointer ${
+                validationError ? 'text-danger' : 'text-text-400 hover:text-primary'
+              }`}
+            >
+              <Link2 size={18} />
+            </button>
+            <input
+              type="text"
+              value={url}
+              onChange={(e) => {
+                setUrl(e.target.value);
+                if (validationError) setValidationError('');
+                if (error) setError('');
+              }}
+              disabled={loading}
+              placeholder="https://example.com"
+              aria-label="URL to analyze"
+              className="flex-1 min-w-0 bg-transparent border-none outline-none text-text-900 px-1.5 py-3 font-mono text-sm sm:text-base placeholder:text-text-400 focus:ring-0"
+            />
+            {url && !loading && (
+              <button
+                type="button"
+                onClick={handleClear}
+                aria-label="Clear URL input"
+                className="p-2 mr-1 rounded-lg text-text-400 hover:text-text-900 hover:bg-surface-100 transition-colors cursor-pointer shrink-0"
+              >
+                <X size={16} />
+              </button>
+            )}
+          </div>
           <button
             type="submit"
-            disabled={loading || !url}
-            className="ml-2 sm:ml-3 bg-primary text-white px-5 sm:px-10 py-4 sm:py-6 rounded-[1.5rem] sm:rounded-[1.8rem] font-black tracking-widest flex items-center gap-2 sm:gap-3 hover:bg-primary-600 transition-all disabled:opacity-50 disabled:cursor-not-allowed shadow-xl shadow-primary/20 hover:scale-[1.02] active:scale-[0.98]"
+            disabled={loading || !url.trim()}
+            className="w-full sm:w-auto sm:ml-2 bg-primary hover:bg-primary-600 text-white px-6 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer shrink-0"
           >
-            {loading ? <Loader2 className="animate-spin" size={20} /> : <Search size={20} className="sm:w-6 sm:h-6" />}
-            <span className={loading ? 'inline' : 'hidden xs:inline'}>
-              {loading ? 'SCANNING' : 'ANALYZE'}
-            </span>
+            {loading ? <Loader2 className="animate-spin" size={16} /> : <Search size={16} />}
+            <span>{loading ? 'Scanning' : 'Scan URL'}</span>
           </button>
         </div>
 
-        <AnimatePresence>
+        <AnimatePresence mode="wait">
           {loading && (
             <motion.div
-              initial={{ opacity: 0, y: 20 }}
+              key="loading"
+              initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 10 }}
-              className="absolute -bottom-28 sm:-bottom-24 left-0 right-0 flex flex-col items-center gap-4 px-4"
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              className="mt-4 flex flex-col items-center gap-2.5"
             >
-              <div className="flex items-center gap-3 bg-white px-4 sm:px-6 py-2.5 sm:py-3 rounded-2xl border border-surface-200 shadow-xl w-full max-w-[280px] sm:max-w-none sm:w-auto">
-                <motion.div
-                  key={scanStep}
-                  initial={{ opacity: 0, scale: 0.8 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  className="text-primary shrink-0"
-                >
-                  {scanSteps[scanStep].icon}
-                </motion.div>
-                <span className="text-text-900 font-black text-xs sm:text-sm tracking-wide flex-1 sm:min-w-[200px] truncate">
-                  {scanSteps[scanStep].label}
-                </span>
-                <span className="text-primary font-black text-[10px] sm:text-xs tabular-nums">
-                  {scanProgress}%
-                </span>
+              <div className="w-full max-w-md flex items-center justify-between gap-3 text-xs text-text-600 px-1">
+                <span className="font-medium truncate">{SCAN_STEPS[scanStep]}</span>
+                <span className="font-mono font-medium text-text-500 tabular-nums">{scanProgress}%</span>
               </div>
-
-              {/* Progress Bar */}
-              <div className="w-48 sm:w-64 h-1.5 bg-surface-100 rounded-full overflow-hidden border border-surface-200 shadow-inner">
+              <div className="w-full max-w-md h-1 bg-surface-200 rounded-full overflow-hidden">
                 <motion.div
                   className="h-full bg-primary"
                   initial={{ width: 0 }}
                   animate={{ width: `${scanProgress}%` }}
+                  transition={{ ease: 'easeOut', duration: 0.12 }}
                 />
               </div>
+              {isSlowLoading && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <p className="text-xs text-text-500">
+                    Server is waking up — this can take a moment on free hosting.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleCancelScan}
+                    className="text-xs font-medium text-text-600 hover:text-danger underline underline-offset-2 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
             </motion.div>
           )}
 
-          {validationError && (
+          {!loading && validationError && (
             <motion.div
-              initial={{ opacity: 0, y: -10 }}
+              key="validation-error"
+              initial={{ opacity: 0, y: -4 }}
               animate={{ opacity: 1, y: 0 }}
-              className="absolute -bottom-10 left-6 flex items-center gap-2 text-danger font-bold text-sm"
+              exit={{ opacity: 0 }}
+              role="alert"
+              className="mt-3 px-2 flex items-center gap-2 text-danger text-sm font-medium"
             >
-              <AlertCircle size={16} />
-              {validationError}
+              <AlertCircle size={15} className="shrink-0" />
+              <span>{validationError}</span>
+            </motion.div>
+          )}
+
+          {!loading && error && (
+            <motion.div
+              key="request-error"
+              initial={{ opacity: 0, y: -4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0 }}
+              role="alert"
+              className="mt-3 px-2 flex items-center justify-center sm:justify-start gap-2 text-danger text-sm font-medium"
+            >
+              <AlertCircle size={15} className="shrink-0" />
+              <span>{error}</span>
             </motion.div>
           )}
         </AnimatePresence>
-
-        {error && (
-          <p className="absolute -bottom-14 left-0 right-0 text-center text-danger text-sm font-black flex items-center justify-center gap-2">
-            <div className="w-1.5 h-1.5 rounded-full bg-danger animate-pulse" />
-            {error}
-          </p>
-        )}
-      </motion.form>
+      </form>
 
       <AnimatePresence mode="wait">
         {result && (
           <motion.div
-            key="results"
-            initial={{ opacity: 0, y: 60 }}
+            key={`${result.url}-${result.timestamp}`}
+            initial={{ opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -60 }}
-            transition={{ type: 'spring', damping: 20, stiffness: 80 }}
-            className="w-full max-w-4xl space-y-12 z-10 pb-20"
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.28, ease: 'easeOut' }}
+            className="w-full max-w-3xl space-y-6 z-10 pb-12"
           >
-            <RiskMeter score={result.riskScore} status={result.status} confidence={result.confidence} />
+            <RiskMeter
+              score={result.riskScore}
+              status={result.status}
+              confidence={result.confidence}
+              url={result.url}
+              hostname={result.hostname}
+              protocol={result.protocol}
+              threats={result.threats}
+            />
             <ThreatDetails threats={result.threats} />
           </motion.div>
         )}
       </AnimatePresence>
-
     </div>
   );
 };
 
 export default Home;
+
 
 
 
